@@ -1,0 +1,372 @@
+// Template feed API (D1 + R2). Needs bindings: MEDIA_STORAGE (D1) and MEDIA_BUCKET (R2).
+//
+//   GET    /templates?limit=10&cursor=...    public feed (published only), newest first
+//   GET    /templates/:id                    one template (metadata only: NO edit data)
+//   POST   /templates                  [auth] create draft {title, description, aspect, durationMs, videoWidth, videoHeight}
+//   PUT    /templates/:id/file         [auth, owner] raw .cftpl body (the template file, see tplfile.js)
+//   PUT    /templates/:id/asset/:n     [auth, owner] raw body of ONE stored file the template file refers to as "tplasset:N"
+//                                      (a Disabled clip, a sticker picture, a picture background)
+//   PUT    /templates/:id/video        [auth, owner] raw mp4 body
+//   PUT    /templates/:id/thumb        [auth, owner] raw jpeg body
+//   POST   /templates/:id/publish      [auth, owner]  (needs the template file AND the video)
+//   GET    /templates/:id/file         the template file. The app calls this ONLY when the user taps "Use template".
+//   POST   /templates/:id/use                count a use (public)
+//   POST   /templates/:id/report       [auth] {reason}   (3 different reporters hide it)
+//   DELETE /templates/:id              [auth, owner]
+//   GET    /media/templates/:id/video|thumb|asset/:n  stream from R2 (supports Range for seeking)
+//                                            (legacy templates may also have audio/:n)
+//
+// WHAT IS STORED per template: (1) the complete exported MP4 (plus a small cover JPEG taken from that same video),
+// (2) ONE template file (.cftpl, not a ZIP): only code/data describing how the video was edited, never any media, and
+// (3) the files that must stay with the template: every clip the creator set to Disabled (users can't replace it),
+// sticker pictures and picture backgrounds. They sit in R2 as asset_N and the template file refers to them as
+// "tplasset:N". Enabled clips are never stored: the user brings their own.
+// The user never sees the template file; it is uploaded together with the MP4 and downloaded only on "Use template".
+// On upload the server opens the file, validates it and derives `info_json` (counts, effects, every element) itself,
+// so the summary shown in the feed can't be faked. (Templates published by older app versions kept the same data in
+// `recipe_json`; for them the server builds the template file on the fly.)
+import { sessionFromRequest } from "./auth.js";
+import { buildEditInfo, validateRecipe, summaryOf, collectAssetRefs, MAX_ASSETS } from "./editinfo.js";
+import { encodeTemplateFile, decodeTemplateFile, MAX_FILE_BYTES } from "./tplfile.js";
+
+const MAX_VIDEO = 60 * 1024 * 1024;   // 60 MB
+const MAX_THUMB = 1 * 1024 * 1024;    // 1 MB
+const MAX_ASSET = 25 * 1024 * 1024;   // 25 MB per stored file (a Disabled clip, a sticker picture, a background)
+const MAX_ASSET_TOTAL = 150 * 1024 * 1024;   // all stored files of one template together
+const MIN_VIDEO = 10 * 1024;          // anything smaller than 10 KB is not a real exported video
+const MAX_AUDIO = 8;                  // legacy only: older templates may still have uploaded music files
+const HIDE_AT_REPORTS = 3;
+const PAGE_MAX = 20;
+
+const now = () => Math.floor(Date.now() / 1000);
+const json = (obj, status = 200) =>
+  new Response(JSON.stringify(obj), {
+    status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+const err = (status, message) => json({ error: message }, status);
+/** MP4 / MOV container: bytes 4-7 spell "ftyp". */
+export const isMp4Header = (b) => b.length >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70;
+const keyOf = (id, kind) =>
+  `cutflow/templates/${id}/${kind === "video" ? "video.mp4" : kind === "thumb" ? "thumb.jpg" : kind === "file" ? "template.cftpl" : kind}`;
+const audioKey = (id, n) => `cutflow/templates/${id}/audio_${n}`;
+const assetKey = (id, n) => `cutflow/templates/${id}/asset_${n}`;
+const safeJson = (txt, fallback) => { try { return JSON.parse(txt); } catch (_) { return fallback; } };
+const clean = (s, max) => String(s ?? "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, max);
+
+function publicItem(r, origin, viewerId) {
+  return {
+    id: r.id,
+    title: r.title,
+    description: r.description,
+    authorName: r.author_name,
+    authorPicture: r.author_picture,
+    aspect: r.aspect_label,
+    durationMs: r.duration_ms,
+    slotCount: r.slot_count,
+    uses: r.uses_count,
+    videoUrl: `${origin}/media/templates/${r.id}/video`,
+    thumbUrl: r.has_thumb ? `${origin}/media/templates/${r.id}/thumb` : null,
+    mine: !!viewerId && viewerId === r.author_id,
+    // Exactly what the creator exported: same picture size. (The clip slots live in the template file.)
+    videoWidth: r.video_w || 0,
+    videoHeight: r.video_h || 0,
+    audioCount: r.audio_count || 0,
+    // how the video was edited: counts + which effects (the full element list stays in the template file)
+    info: summaryOf(safeJson(r.info_json, { counts: {}, effects: [] })),
+  };
+}
+
+async function viewerId(request, env) {
+  if (!request.headers.get("Authorization")) return null;
+  const s = await sessionFromRequest(request, env);
+  return s ? s.userId : null;
+}
+
+async function streamR2(request, env, key, contentType) {
+  const obj = await env.MEDIA_BUCKET.get(key, { range: request.headers });
+  if (!obj) return new Response("Not found", { status: 404 });
+  const h = new Headers({
+    "Content-Type": contentType,
+    "Accept-Ranges": "bytes",
+    "ETag": obj.httpEtag,
+    "Cache-Control": "public, max-age=3600",
+  });
+  let status = 200;
+  if (obj.range) {
+    const start = obj.range.offset ?? (obj.size - obj.range.length);
+    const end = start + obj.range.length - 1;
+    h.set("Content-Range", `bytes ${start}-${end}/${obj.size}`);
+    h.set("Content-Length", String(obj.range.length));
+    status = 206;
+  } else {
+    h.set("Content-Length", String(obj.size));
+  }
+  return new Response(request.method === "HEAD" ? null : obj.body, { status, headers: h });
+}
+
+/** The stored-file numbers ("tplasset:N") that a template's own file refers to; null when the file can't be read. */
+async function refsOfStoredFile(env, id) {
+  try {
+    const obj = await env.MEDIA_BUCKET.get(keyOf(id, "file"));
+    if (!obj) return null;
+    const doc = await decodeTemplateFile(new Uint8Array(await obj.arrayBuffer()));
+    return collectAssetRefs(doc.recipe);
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function handleTemplates(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (!path.startsWith("/templates") && !path.startsWith("/media/templates/")) return null;
+  const origin = url.origin;
+  const db = env.MEDIA_STORAGE;
+
+  try {
+    // ---------- media streaming ----------
+    let m = /^\/media\/templates\/([\w-]+)\/(video|thumb|audio\/\d{1,2}|asset\/\d{1,2})$/.exec(path);
+    if (m && (request.method === "GET" || request.method === "HEAD")) {
+      const row = await db.prepare("SELECT status FROM templates WHERE id = ?").bind(m[1]).first();
+      if (!row || row.status === "hidden") return new Response("Not found", { status: 404 });
+      // drafts are not public, only published templates stream
+      if (row.status !== "published") return new Response("Not found", { status: 404 });
+      if (m[2].startsWith("audio/")) {
+        const n = parseInt(m[2].slice(6), 10);
+        if (!(n >= 0 && n < MAX_AUDIO)) return new Response("Not found", { status: 404 });
+        return streamR2(request, env, audioKey(m[1], n), "application/octet-stream");
+      }
+      if (m[2].startsWith("asset/")) {
+        const n = parseInt(m[2].slice(6), 10);
+        if (!(n >= 0 && n < MAX_ASSETS)) return new Response("Not found", { status: 404 });
+        return streamR2(request, env, assetKey(m[1], n), "application/octet-stream");
+      }
+      return streamR2(request, env, keyOf(m[1], m[2]),
+        m[2] === "video" ? "video/mp4" : "image/jpeg");
+    }
+
+    // ---------- list ----------
+    if (path === "/templates" && request.method === "GET") {
+      const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "10", 10) || 10, 1), PAGE_MAX);
+      const cursor = url.searchParams.get("cursor");
+      let sql = `SELECT * FROM templates WHERE status = 'published' AND has_video = 1`;
+      const binds = [];
+      if (cursor) {
+        const [ts, cid] = cursor.split("_");
+        sql += ` AND (published_at < ? OR (published_at = ? AND id < ?))`;
+        binds.push(parseInt(ts, 10) || 0, parseInt(ts, 10) || 0, cid || "");
+      }
+      sql += ` ORDER BY published_at DESC, id DESC LIMIT ?`;
+      binds.push(limit + 1);
+      const { results } = await db.prepare(sql).bind(...binds).all();
+      const rows = results || [];
+      const page = rows.slice(0, limit);
+      const vid = await viewerId(request, env);
+      const last = page[page.length - 1];
+      return json({
+        items: page.map((r) => publicItem(r, origin, vid)),
+        nextCursor: rows.length > limit && last ? `${last.published_at}_${last.id}` : null,
+      });
+    }
+
+    // ---------- create draft ----------
+    if (path === "/templates" && request.method === "POST") {
+      const s = await sessionFromRequest(request, env);
+      if (!s) return err(401, "Sign in to publish templates");
+      const body = await request.json().catch(() => null);
+      if (!body) return err(400, "Invalid request");
+      const title = clean(body.title, 60);
+      if (title.length < 2) return err(400, "Title is too short");
+      const id = crypto.randomUUID();
+      // slot_count, slots_json and info_json are filled in when the template file arrives (PUT .../file)
+      await db.prepare(
+        `INSERT INTO templates (id, author_id, author_name, author_picture, title, description,
+           aspect_label, duration_ms, slot_count, recipe_json, status, created_at,
+           video_w, video_h, slots_json, audio_count, info_json, has_file)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', 'draft', ?, ?, ?, '[]', 0, '{}', 0)`
+      ).bind(id, s.userId, s.user.username, null, title,
+             clean(body.description, 300), clean(body.aspect, 8) || "9:16",
+             Math.max(0, parseInt(body.durationMs, 10) || 0), now(),
+             Math.max(0, Math.min(parseInt(body.videoWidth, 10) || 0, 8192)),
+             Math.max(0, Math.min(parseInt(body.videoHeight, 10) || 0, 8192))).run();
+      return json({ id });
+    }
+
+    m = /^\/templates\/([\w-]+)(?:\/(file|video|thumb|publish|use|report|asset\/\d{1,2}))?$/.exec(path);
+    if (!m) return err(404, "Not found");
+    const [, id, action] = m;
+
+    // ---------- single template (metadata only) ----------
+    if (!action && request.method === "GET") {
+      const r = await db.prepare("SELECT * FROM templates WHERE id = ? AND status = 'published'").bind(id).first();
+      if (!r) return err(404, "Template not found");
+      return json(publicItem(r, origin, await viewerId(request, env)));
+    }
+
+    // ---------- the template file (only requested when the user taps "Use template") ----------
+    if (action === "file" && request.method === "GET") {
+      const r = await db.prepare("SELECT * FROM templates WHERE id = ? AND status = 'published'").bind(id).first();
+      if (!r) return err(404, "Template not found");
+      let bytes = null;
+      if (r.has_file) {
+        const obj = await env.MEDIA_BUCKET.get(keyOf(id, "file"));
+        if (obj) bytes = new Uint8Array(await obj.arrayBuffer());
+      } else {
+        // published by an older app version: the edit data is in the database, wrap it in the same file format
+        const recipe = safeJson(r.recipe_json, null);
+        if (recipe) bytes = await encodeTemplateFile({ recipe, slots: safeJson(r.slots_json, []) });
+      }
+      if (!bytes) return err(404, "Template data not found");
+      return new Response(bytes, { headers: {
+        "Content-Type": "application/octet-stream", "Content-Length": String(bytes.length), "Cache-Control": "no-store" } });
+    }
+
+    // ---------- count a use ----------
+    if (action === "use" && request.method === "POST") {
+      await db.prepare("UPDATE templates SET uses_count = uses_count + 1 WHERE id = ? AND status = 'published'").bind(id).run();
+      return json({ ok: true });
+    }
+
+    // everything below needs a signed-in user
+    const s = await sessionFromRequest(request, env);
+    if (!s) return err(401, "Not signed in");
+    const row = await db.prepare("SELECT * FROM templates WHERE id = ?").bind(id).first();
+    if (!row) return err(404, "Template not found");
+
+    if (action === "report" && request.method === "POST") {
+      if (row.author_id === s.userId) return err(400, "You cannot report your own template");
+      const body = await request.json().catch(() => ({}));
+      await db.prepare(
+        "INSERT OR IGNORE INTO template_reports (template_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?)"
+      ).bind(id, s.userId, clean(body.reason, 200), now()).run();
+      const c = await db.prepare("SELECT COUNT(*) AS c FROM template_reports WHERE template_id = ?").bind(id).first();
+      await db.prepare("UPDATE templates SET report_count = ?, status = CASE WHEN ? >= ? AND status = 'published' THEN 'hidden' ELSE status END WHERE id = ?")
+        .bind(c.c, c.c, HIDE_AT_REPORTS, id).run();
+      return json({ ok: true });
+    }
+
+    // owner-only from here
+    if (row.author_id !== s.userId) return err(403, "Not your template");
+
+    if (action === "file" && request.method === "PUT") {
+      if (row.status !== "draft") return err(409, "Already published");
+      const len = parseInt(request.headers.get("Content-Length") || "0", 10);
+      if (!len) return err(411, "Content-Length required");
+      if (len > MAX_FILE_BYTES) return err(413, "Template file is too large");
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      let doc;
+      try { doc = await decodeTemplateFile(bytes); } catch (e) { return err(400, e.message); }
+      // The file may only DESCRIBE media (no uri, no picture). Counts and the element list are derived here, from the
+      // recipe itself; nothing the client claims about them is trusted.
+      const invalid = validateRecipe(doc.recipe);
+      if (invalid) return err(400, invalid);
+      const mainClips = Array.isArray(doc.recipe.clips) ? doc.recipe.clips.length : 0;
+      const overlays = Array.isArray(doc.recipe.pipLayers) ? doc.recipe.pipLayers.length : 0;
+      const slotCount = mainClips + overlays;
+      if (mainClips < 1) return err(400, "The template needs at least one main-timeline clip");
+      if (slotCount > 30) return err(400, "A template can have at most 30 clips in total");
+      const slots = doc.slots.map((x) => ({
+        ms: Math.max(0, Math.min(parseInt(x && x.ms, 10) || 0, 10 * 60 * 1000)),
+        video: !!(x && x.video),
+        overlay: !!(x && x.overlay),
+        locked: !!(x && x.locked),       // true = Disabled: the user can't replace it, its file is stored with the template
+      }));
+      if (slots.length !== slotCount) return err(400, "Slot list does not match the template");
+      // the slot list and the recipe must agree on which clips are Disabled
+      const flags = [...doc.recipe.clips, ...(Array.isArray(doc.recipe.pipLayers) ? doc.recipe.pipLayers : [])]
+        .map((c) => !!(c && c.templateLocked));
+      if (flags.some((f, i) => f !== slots[i].locked)) return err(400, "Slot list does not match the template");
+      // users must have at least one clip to fill
+      const userSlots = slots.filter((x) => !x.locked).length;
+      if (userSlots < 1) return err(400, "At least one clip must stay Enabled");
+      const info = buildEditInfo(doc.recipe, slots);
+      await env.MEDIA_BUCKET.put(keyOf(id, "file"), bytes, { httpMetadata: { contentType: "application/octet-stream" } });
+      // slot_count = what a user has to supply (Enabled clips only); slots_json lists every slot incl. Disabled ones
+      await db.prepare(
+        "UPDATE templates SET has_file = 1, slot_count = ?, slots_json = ?, info_json = ?, recipe_json = '' WHERE id = ?"
+      ).bind(userSlots, JSON.stringify(slots), JSON.stringify(info), id).run();
+      return json({ ok: true });
+    }
+
+    // ---------- stored files of the template (Disabled clips, sticker pictures, picture backgrounds) ----------
+    if (action && action.startsWith("asset/") && request.method === "PUT") {
+      if (row.status !== "draft") return err(409, "Already published");
+      const n = parseInt(action.slice(6), 10);
+      if (!(n >= 0 && n < MAX_ASSETS)) return err(400, "Invalid file number");
+      if (!row.has_file) return err(409, "Upload the template file first");
+      // only files that the template file really refers to are accepted
+      const refs = await refsOfStoredFile(env, id);
+      if (!refs || !refs.includes(n)) return err(400, "The template file does not use this file");
+      const len = parseInt(request.headers.get("Content-Length") || "0", 10);
+      if (!len) return err(411, "Content-Length required");
+      if (len > MAX_ASSET) return err(413, "A stored clip or picture is larger than 25 MB");
+      let total = len;
+      for (const k of refs) {
+        if (k === n) continue;
+        const h = await env.MEDIA_BUCKET.head(assetKey(id, k));
+        if (h) total += h.size;
+      }
+      if (total > MAX_ASSET_TOTAL) return err(413, "The fixed clips of this template are larger than 150 MB together");
+      await env.MEDIA_BUCKET.put(assetKey(id, n), request.body, { httpMetadata: { contentType: "application/octet-stream" } });
+      const head = await env.MEDIA_BUCKET.head(assetKey(id, n));
+      if (!head || head.size < 1) {
+        await env.MEDIA_BUCKET.delete(assetKey(id, n));
+        return err(400, "The file is empty");
+      }
+      return json({ ok: true });
+    }
+
+    if ((action === "video" || action === "thumb") && request.method === "PUT") {
+      if (row.status !== "draft") return err(409, "Already published");
+      const max = action === "video" ? MAX_VIDEO : MAX_THUMB;
+      const len = parseInt(request.headers.get("Content-Length") || "0", 10);
+      if (!len) return err(411, "Content-Length required");
+      if (len > max) return err(413, action === "video" ? "Video is larger than 60 MB" : "Thumbnail too large");
+      await env.MEDIA_BUCKET.put(keyOf(id, action), request.body, {
+        httpMetadata: { contentType: action === "video" ? "video/mp4" : "image/jpeg" } });
+      // Only a complete exported MP4 is accepted: it must be an MP4 container (an "ftyp" box at the start) and have
+      // a believable size. Anything else is deleted again.
+      if (action === "video") {
+        const head = await env.MEDIA_BUCKET.head(keyOf(id, "video"));
+        const first = await env.MEDIA_BUCKET.get(keyOf(id, "video"), { range: { offset: 0, length: 12 } });
+        const bytes = first ? new Uint8Array(await first.arrayBuffer()) : new Uint8Array(0);
+        if (!isMp4Header(bytes) || !head || head.size < MIN_VIDEO) {
+          await env.MEDIA_BUCKET.delete(keyOf(id, "video"));
+          await db.prepare("UPDATE templates SET has_video = 0 WHERE id = ?").bind(id).run();
+          return err(400, "Only a complete exported MP4 video can be uploaded");
+        }
+      }
+      await db.prepare(`UPDATE templates SET ${action === "video" ? "has_video" : "has_thumb"} = 1 WHERE id = ?`).bind(id).run();
+      return json({ ok: true });
+    }
+
+    if (action === "publish" && request.method === "POST") {
+      if (!row.has_video) return err(400, "Upload the video first");
+      if (!row.has_file) return err(400, "The template file is missing. Update the app and publish again");
+      // every file the template file refers to must be stored, otherwise a Disabled clip would be missing for users
+      const refs = await refsOfStoredFile(env, id);
+      if (!refs) return err(400, "The template file is missing. Update the app and publish again");
+      for (const n of refs) {
+        if (!(await env.MEDIA_BUCKET.head(assetKey(id, n)))) return err(400, "A fixed clip or picture of the template was not uploaded. Publish again");
+      }
+      await db.prepare("UPDATE templates SET status = 'published', published_at = ? WHERE id = ? AND status = 'draft'")
+        .bind(now(), id).run();
+      return json({ ok: true, id });
+    }
+
+    if (!action && request.method === "DELETE") {
+      const keys = [keyOf(id, "video"), keyOf(id, "thumb"), keyOf(id, "file")];
+      for (let n = 0; n < MAX_AUDIO; n++) keys.push(audioKey(id, n));
+      for (let n = 0; n < MAX_ASSETS; n++) keys.push(assetKey(id, n));
+      await env.MEDIA_BUCKET.delete(keys);
+      await db.batch([
+        db.prepare("DELETE FROM template_reports WHERE template_id = ?").bind(id),
+        db.prepare("DELETE FROM templates WHERE id = ?").bind(id),
+      ]);
+      return json({ ok: true });
+    }
+
+    return err(405, "Method not allowed");
+  } catch (e) {
+    return err(500, "Server error");
+  }
+}

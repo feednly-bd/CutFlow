@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">CutFlow</string>
+    <string name="home_hero_badge">Studio Engine v2.5</string>
+    <string name="home_hero_headline">Max precision, zero limits</string>
+    <string name="home_new_video">New video</string>
+    <string name="home_edit_photo">Edit photo</string>
+    <string name="home_recent_projects">Recent Projects</string>
+    <string name="home_quick_tools">Studio Tools</string>
+    <string name="export_button">Export</string>
+    <string name="mute_clip">Mute clip</string>
+    <string name="unmute_clip">Unmute clip</string>
+    <string name="precut_label">Precut</string>
+    <string name="cover_label">Cover</string>
+    <string name="add_audio_track">+ Add audio</string>
+    <string name="add_text_track">+ Add text</string>
+    <string name="pinch_to_zoom">Pinch to zoom, drag to move</string>
+</resources>
