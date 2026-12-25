@@ -1,0 +1,14 @@
+{
+  "title": "Sample Border Glow",
+  "sample": "NEON NEWS",
+  "font": "space",
+  "color": "#1BE3DA",
+  "bold": true,
+  "size": 32,
+  "align": "center",
+  "letterSpacing": 2,
+  "shadow": { "color": "#000000", "blur": 8, "opacity": 0.8, "dx": 3, "dy": 4 },
+  "border": { "color": "#FFFFFF", "width": 2, "opacity": 1 },
+  "glow": { "color": "#1BE3DA", "blur": 16, "opacity": 0.95 },
+  "anim": { "in": "ZOOM_IN", "out": "ZOOM_OUT", "durationMs": 600, "intensity": 1.2, "outDurationMs": 400 }
+}

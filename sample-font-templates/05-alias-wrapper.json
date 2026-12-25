@@ -1,0 +1,16 @@
+{
+  "title": "Sample Alias Wrapper",
+  "sample": "ALIAS TEST",
+  "style": {
+    "fontFamily": "Bebas Neue",
+    "textColor": "rgb(100%, 85%, 0%)",
+    "fontSize": 36,
+    "fontWeight": "bold",
+    "textAlign": "centre",
+    "background": { "gradientColors": ["#B71C1C", "#FF8F00"], "padding": 12, "cornerRadius": 10 },
+    "animation": {
+      "in": { "type": "slide_from_left", "duration": 0.8, "easing": "ease-out" },
+      "out": { "type": "fade_out", "duration": 0.35 }
+    }
+  }
+}

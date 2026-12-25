@@ -1,0 +1,8 @@
+{
+  "name": "cutflow-auth-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/auth.test.mjs test/templates.test.mjs test/templatefile.test.mjs test/catalog.test.mjs test/effectfile.test.mjs test/fonttemplate.test.mjs test/cache.test.mjs"
+  }
+}

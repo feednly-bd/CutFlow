@@ -1,0 +1,19 @@
+{
+  "title": "Sample Typewriter",
+  "sample": "Typewriter headline",
+  "font": "mono",
+  "color": "#00E676",
+  "bold": true,
+  "size": 26,
+  "align": "left",
+  "bg": { "style": "BOX", "color": "#000000", "opacity": 0.75, "padding": 10, "corner": 6 },
+  "anim": {
+    "in": "TYPEWRITER",
+    "out": "FADE",
+    "durationMs": 1600,
+    "delayMs": 100,
+    "easing": "LINEAR",
+    "outDurationMs": 300,
+    "outDelayMs": 0
+  }
+}

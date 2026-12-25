@@ -1,0 +1,15 @@
+name = "cutflow-auth"            # use your existing worker's name only when merging auth.js into it
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+account_id = "911013cd3526b7a74840b343f7d5ceaa"
+
+[[d1_databases]]
+binding = "MEDIA_STORAGE"
+database_name = "MEDIA_STORAGE"
+database_id = "PUT_YOUR_D1_DATABASE_ID_HERE"   # wrangler d1 list
+
+# Effects & stickers catalog admin key (never commit it):  wrangler secret put CATALOG_ADMIN_KEY
+
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "theprottoy-news-media-storage-system"

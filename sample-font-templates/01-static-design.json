@@ -1,0 +1,12 @@
+{
+  "title": "Sample Static",
+  "sample": "STATIC TITLE",
+  "font": "bebas",
+  "color": "#FFFFFF",
+  "bold": true,
+  "size": 34,
+  "align": "center",
+  "bg": { "style": "BOX", "color": "#1565C0", "opacity": 1, "padding": 10, "corner": 8 },
+  "shadow": { "color": "#000000", "blur": 6, "opacity": 0.7, "dx": 2, "dy": 3 },
+  "anim": { "in": "NONE", "out": "NONE" }
+}

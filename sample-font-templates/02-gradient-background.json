@@ -1,0 +1,20 @@
+{
+  "title": "Sample Gradient",
+  "sample": "GRADIENT BAR",
+  "font": "jakarta",
+  "color": "#FFFFFF",
+  "bold": true,
+  "size": 30,
+  "align": "center",
+  "letterSpacing": 1,
+  "bg": {
+    "style": "PILL",
+    "color": "#6A1B9A",
+    "opacity": 1,
+    "padding": 12,
+    "corner": 24,
+    "gradientMid": "#AD1457",
+    "gradientEnd": "#EF6C00"
+  },
+  "anim": { "in": "SLIDE_UP", "out": "FADE", "durationMs": 700, "easing": "EASE_OUT", "outDurationMs": 350 }
+}
